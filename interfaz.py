@@ -6,13 +6,21 @@ Interfaz gráfica (tkinter) para generar acreditaciones WCA.
 Uso:
     python interfaz.py
 
-Necesita acreditaciones.py en la misma carpeta. Genera la acreditación igual que
-el script (misma plantilla y misma lógica), pero permite cambiar sin tocar código:
-  * tamaños de letra de cada elemento
+Necesita acreditaciones.py y WCALogo_white.svg en la misma carpeta. Genera la
+acreditación igual que el script (misma plantilla y misma lógica), pero permite
+cambiar sin tocar código:
+  * tamaños de letra de cada elemento y modo de la tabla (fijo o máximo posible)
   * fuentes
   * colores
   * QR (URL que se genera, o imagen PNG/SVG ya hecha)
-  * logos, título, competición y ruta de salida
+  * logos (entre QR, adicionales y el del pie de la columna derecha)
+  * título, competición y rutas de salida
+
+Los QR tienen valores por defecto que ya vienen rellenos y admiten marcadores:
+    Grupos     -> https://www.competitiongroups.com/competitions/{compid}/persons/{competitor_id}
+    Resultados -> https://www.worldcubeassociation.org/competitions/{compid}/live
+donde {compid} es el ID de la competición y {competitor_id} el registrantId de
+cada persona. Dejar un campo vacío significa "usar el valor por defecto".
 
 El botón "Guardar ajustes" escribe el JSON que luego puedes pasar al script con
     python acreditaciones.py --compid <id> --config ajustes.json --out acreditaciones.pdf
@@ -34,8 +42,9 @@ CAMPOS_TAMANO = [
     ("open", "Nombre del open"),
     ("competidor", "Nombre del competidor"),
     ("id", "ID del competidor"),
-    ("tabla", "Tabla: tamaño máximo"),
+    ("tabla", "Tabla: tamaño fijo (solo modo fijo)"),
     ("tabla_min", "Tabla: tamaño mínimo"),
+    ("tabla_max", "Tabla: tope en modo automático"),
     ("qr_tit", "Títulos de los QR"),
     ("leyenda", "Leyenda (texto)"),
     ("leyenda_tit", "Leyenda (rótulo)"),
@@ -60,12 +69,19 @@ FUENTES_SUGERIDAS = [
     "'Courier New', monospace",
 ]
 
+# Valores por defecto de los QR (iguales a los del script). Se muestran
+# rellenos en la interfaz; dejando el campo vacío se usan estos mismos.
+QR_DEFECTO = {
+    "grupos": "https://www.competitiongroups.com/competitions/{compid}/persons/{competitor_id}",
+    "resultados": "https://www.worldcubeassociation.org/competitions/{compid}/live",
+}
+
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Acreditaciones WCA")
-        self.geometry("900x820")
+        self.geometry("900x880")
         self.cfg = json.loads(json.dumps(base.CONFIG))
 
         self.vars = {}
@@ -85,6 +101,7 @@ class App(tk.Tk):
         ttk.Button(barra, text="Generar PDF", command=self.generar).pack(side="left", padx=6)
         ttk.Button(barra, text="Guardar ajustes JSON", command=self.guardar_json).pack(side="left")
         ttk.Button(barra, text="Cargar ajustes JSON", command=self.cargar_json).pack(side="left", padx=6)
+        ttk.Button(barra, text="QR por defecto", command=self.restaurar_qr).pack(side="left")
         self.estado = ttk.Label(barra, text="", foreground="#555")
         self.estado.pack(side="right")
 
@@ -144,10 +161,18 @@ class App(tk.Tk):
             ttk.Label(f, text=texto).grid(row=i, column=0, sticky="w", pady=3)
             ttk.Spinbox(f, from_=3, to=30, increment=0.2, width=8,
                         textvariable=self.vars["t_" + clave]).grid(row=i, column=1, sticky="w", padx=8)
-        ttk.Label(f, text="La tabla se reduce automáticamente entre el mínimo y el máximo\n"
-                          "según el número de rondas del horario.",
-                  foreground="#555").grid(row=len(CAMPOS_TAMANO) + 1, column=0, columnspan=3,
-                                          sticky="w", pady=(10, 0))
+        fila = len(CAMPOS_TAMANO) + 1
+
+        self.var_tabla_auto = tk.BooleanVar()
+        ttk.Checkbutton(f, text="Tabla al máximo tamaño posible (desactivar = tamaño fijo)",
+                        variable=self.var_tabla_auto).grid(row=fila, column=0, columnspan=3,
+                                                           sticky="w", pady=(8, 0))
+        fila += 1
+        ttk.Label(f, text="Modo automático: se calcula el tamaño para que la tabla llene la hoja\n"
+                          "una vez colocados cabecera, QR y leyenda (con tope 'tabla_max').\n"
+                          "Modo fijo: parte del tamaño indicado y solo se reduce (hasta 'tabla_min')\n"
+                          "si hay demasiadas filas.",
+                  foreground="#555").grid(row=fila, column=0, columnspan=3, sticky="w", pady=(6, 0))
         return f
 
     def _tab_colores(self) -> ttk.Frame:
@@ -167,21 +192,27 @@ class App(tk.Tk):
             nonlocal fila
             self.vars[clave] = tk.StringVar()
             ttk.Label(f, text=etiqueta).grid(row=fila, column=0, sticky="w", pady=3)
-            ttk.Entry(f, textvariable=self.vars[clave], width=52).grid(row=fila, column=1, padx=8, sticky="we")
+            ttk.Entry(f, textvariable=self.vars[clave], width=58).grid(row=fila, column=1, padx=8, sticky="we")
             if boton:
                 ttk.Button(f, text="Buscar…",
                            command=lambda c=clave: self._elegir_archivo(self.vars[c])).grid(row=fila, column=2)
             fila += 1
 
-        campo("QR Grupos: URL (admite {id})", "qr_grupos_url")
+        campo("QR Grupos: URL ({compid} = competición, {competitor_id} = persona)",
+              "qr_grupos_url")
         campo("QR Grupos: imagen propia (opcional, tiene prioridad)", "qr_grupos_img", True)
-        campo("QR Resultados: URL (admite {id})", "qr_resultados_url")
+        campo("QR Resultados: URL ({compid} = competición)", "qr_resultados_url")
         campo("QR Resultados: imagen propia (opcional)", "qr_resultados_img", True)
-        campo("Logo WCA (PNG/SVG, opcional)", "logo_wca", True)
+        campo("Logo entre los QR (PNG/SVG, opcional)", "logo_wca", True)
         campo("Otros logos, separados por ; (opcional)", "logos_otros", True)
+        campo("Logo del pie (vacío = sin logo)", "logo_pie", True)
 
-        ttk.Label(f, text="Si eliges imagen propia para un QR, el script la usa tal cual\n"
-                          "en lugar de generar el código con la URL.",
+        ttk.Label(f, text="Los QR vienen rellenos con los enlaces por defecto: Grupos apunta a\n"
+                          "competitiongroups.com (página de la persona) y Resultados al WCA Live\n"
+                          "de la competición. Los marcadores se sustituyen solos al generar;\n"
+                          "si dejas un campo vacío se usa el valor por defecto del script.\n\n"
+                          "El logo del pie va abajo del todo, en la columna de los QR y la leyenda;\n"
+                          "por defecto es WCALogo_white.svg (en la carpeta del script).",
                   foreground="#555").grid(row=fila, column=0, columnspan=3, sticky="w", pady=(10, 0))
         f.columnconfigure(1, weight=1)
         return f
@@ -200,6 +231,12 @@ class App(tk.Tk):
         if ruta:
             var.set(ruta)
 
+    def restaurar_qr(self):
+        """Vuelve a poner los enlaces por defecto de Grupos y Resultados."""
+        self.vars["qr_grupos_url"].set(QR_DEFECTO["grupos"])
+        self.vars["qr_resultados_url"].set(QR_DEFECTO["resultados"])
+        self.estado.config(text="QR de Grupos y Resultados restaurados a los valores por defecto")
+
     def _volcar_cfg(self):
         """Lleva CONFIG a los widgets."""
         self.vars["compid"].set(self.cfg.get("_compid", "CoriaSoRalAlbur2027"))
@@ -211,16 +248,18 @@ class App(tk.Tk):
             self.vars["pag_" + k].set(str(self.cfg["pagina"][k]))
         for clave, _ in CAMPOS_TAMANO:
             self.vars["t_" + clave].set(str(self.cfg["tamanos"].get(clave, "")))
+        self.var_tabla_auto.set(bool(self.cfg.get("tabla_auto", True)))
         for clave, _ in CAMPOS_COLOR:
             self.var_color[clave].set(self.cfg["colores"].get(clave, ""))
         qr = self.cfg.get("qr", {})
-        self.vars["qr_grupos_url"].set(qr.get("grupos", ""))
-        self.vars["qr_resultados_url"].set(qr.get("resultados", ""))
+        self.vars["qr_grupos_url"].set(qr.get("grupos") or QR_DEFECTO["grupos"])
+        self.vars["qr_resultados_url"].set(qr.get("resultados") or QR_DEFECTO["resultados"])
         self.vars["qr_grupos_img"].set(qr.get("grupos_img", ""))
         self.vars["qr_resultados_img"].set(qr.get("resultados_img", ""))
         logo = self.cfg.get("logos", {})
         self.vars["logo_wca"].set(logo.get("wca", ""))
         self.vars["logos_otros"].set("; ".join(logo.get("otros", [])))
+        self.vars["logo_pie"].set(logo.get("pie", ""))
         self.vars["html"].set("acreditaciones.html")
         self.vars["pdf"].set("acreditaciones.pdf")
 
@@ -246,6 +285,7 @@ class App(tk.Tk):
                 cfg["tamanos"][clave] = float(self.vars["t_" + clave].get())
             except ValueError:
                 raise ValueError(f"El tamaño de '{clave}' debe ser un número.")
+        cfg["tabla_auto"] = bool(self.var_tabla_auto.get())
 
         for clave, _ in CAMPOS_COLOR:
             v = self.var_color[clave].get().strip()
@@ -253,14 +293,23 @@ class App(tk.Tk):
                 raise ValueError(f"Color no válido para '{clave}': {v!r} (usa #rrggbb).")
             cfg["colores"][clave] = v
 
+        # Un campo vacío significa "usar el valor por defecto del script";
+        # los marcadores {compid} y {competitor_id} los sustituye el script.
+        url_grupos = self.vars["qr_grupos_url"].get().strip() or QR_DEFECTO["grupos"]
+        url_result = self.vars["qr_resultados_url"].get().strip() or QR_DEFECTO["resultados"]
         cfg["qr"] = {
-            "grupos": self.vars["qr_grupos_url"].get().strip(),
-            "resultados": self.vars["qr_resultados_url"].get().strip(),
+            "grupos": url_grupos,
+            "resultados": url_result,
             "grupos_img": self.vars["qr_grupos_img"].get().strip(),
             "resultados_img": self.vars["qr_resultados_img"].get().strip(),
         }
         otros = [x.strip() for x in self.vars["logos_otros"].get().split(";") if x.strip()]
-        cfg["logos"] = {"wca": self.vars["logo_wca"].get().strip(), "otros": otros}
+        cfg["logos"] = {
+            "wca": self.vars["logo_wca"].get().strip(),
+            "otros": otros,
+            "pie": self.vars["logo_pie"].get().strip(),
+        }
+        cfg["_compid"] = compid
         return cfg, compid
 
     def _generar_html(self) -> tuple[str, dict]:

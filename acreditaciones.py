@@ -16,7 +16,7 @@ Ejemplos
 
 Interfaz gráfica
 ----------------
-    python interfaz.py     # permite tocar tamaños, fuentes, colores y QR sin editar código
+    python interfaz.py     # tamaños, fuentes, colores, QR y logos sin editar código
 
 Tamaños y fuentes
 -----------------
@@ -24,21 +24,32 @@ Todos los tamaños están en CONFIG["tamanos"] (pt) y se aplican en la plantilla
     open          nombre del open (cabecera)
     competidor    nombre del competidor
     id            ID del competidor
-    tabla         cuerpo de la tabla de horario (máximo; el script lo baja si hay
-                  muchas filas hasta "tabla_min")
-    tabla_min     mínimo de la tabla
+    tabla         cuerpo de la tabla de horario (modo fijo)
+    tabla_min     mínimo de la tabla (se usa en ambos modos)
+    tabla_max     tope superior en modo automático
     qr_tit        títulos "Grupos" / "Resultados"
     leyenda       texto de la leyenda
     leyenda_tit   rótulo "Leyenda"
+CONFIG["tabla_auto"]:
+    true  -> la tabla siempre ocupa el máximo tamaño posible: se calcula el
+             tamaño de letra para que llene la hoja una vez colocados la
+             cabecera, los QR y la leyenda (con tope "tabla_max").
+    false -> tamaño fijo: parte de "tabla" y solo se reduce (hasta "tabla_min")
+             si hay demasiadas filas.
 Las fuentes se eligen en CONFIG["fuente"] (todo) y CONFIG["fuente_tabla"]
 (opcional; si está vacío, la tabla usa la general).
 
-QR
---
-Cada QR se puede definir de dos maneras en CONFIG["qr"]:
-    "grupos" / "resultados"              -> URL (admite {id} para personalizar)
-    "grupos_img" / "resultados_img"      -> ruta a una imagen PNG/SVG ya hecha;
-                                            si se rellena, tiene prioridad.
+QR y logos
+----------
+CONFIG["qr"]: "grupos"/"resultados" son URLs que admiten los marcadores
+"{compid}" (id de la competición) y "{competitor_id}" (también "{id}":
+registrantId de cada persona). Los valores por defecto son:
+    grupos      -> https://www.competitiongroups.com/competitions/{compid}/persons/{competitor_id}
+    resultados  -> https://www.worldcubeassociation.org/competitions/{compid}/live
+Los marcadores se sustituyen SIEMPRE al generar, sea cual sea la URL que pongas.
+"grupos_img"/"resultados_img" son rutas a imágenes ya hechas (tienen prioridad).
+CONFIG["logos"]: "wca" logo entre los QR; "otros" al final de la columna;
+"pie" logo inferior de la columna derecha (por defecto WCALogo_white.svg).
 
 Notas sobre el WCIF
 -------------------
@@ -85,17 +96,18 @@ CONFIG = {
     "fuente": "'DejaVu Sans', 'Liberation Sans', Arial, sans-serif",
     "fuente_tabla": "",                # vacío -> usa la general
 
-    # Tamaños de letra en puntos
     "tamanos": {
         "open": 8.0,
         "competidor": 7.0,
         "id": 7.0,
-        "tabla": 7.4,
+        "tabla": 7.4,        # modo fijo
         "tabla_min": 4.6,
+        "tabla_max": 14.0,   # tope en modo automático
         "qr_tit": 7.2,
         "leyenda": 6.6,
         "leyenda_tit": 6.8,
     },
+    "tabla_auto": True,      # true: máximo posible; false: tamaño fijo
 
     "eventos": {
         "333": "3x3", "222": "2x2", "444": "4x4", "555": "5x5", "666": "6x6", "777": "7x7",
@@ -112,15 +124,18 @@ CONFIG = {
     },
     "leyenda": [["C", "Competir"], ["J", "Juez"], ["R", "Runner"], ["S", "Mezclador"]],
 
-    # QR: URL (admite {id}) o imagen ya hecha (prioridad si se rellena)
+    # Marcadores admitidos: {compid} -> id de la competición;
+    # {competitor_id} o {id} -> registrantId de cada persona.
     "qr": {
-        "grupos": "https://www.worldcubeassociation.org/competitions/CoriaSoRalAlbur2027",
-        "resultados": "https://www.worldcubeassociation.org/competitions/CoriaSoRalAlbur2027",
+        "grupos": "https://www.competitiongroups.com/competitions/{compid}/persons/{competitor_id}",
+        "resultados": "https://www.worldcubeassociation.org/competitions/{compid}/live",
         "grupos_img": "",
         "resultados_img": "",
     },
 
-    "logos": {"wca": "", "otros": []},
+    # "pie": logo inferior de la columna derecha (imagen local, por defecto
+    # WCALogo_white.svg en la misma carpeta que el script).
+    "logos": {"wca": "", "otros": [], "pie": "WCALogo_white.svg"},
 
     "incluir_roles": ["competitor"],
     "mostrar_nombre": True,
@@ -136,6 +151,11 @@ ACT_RE = re.compile(r"^([A-Za-z0-9]+)-r(\d+)(?:-a(\d+))?(?:-g(\d+))?$")
 DIAS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 
 WCIF_URL = "https://www.worldcubeassociation.org/api/v0/competitions/{compid}/wcif"
+
+MM_POR_PT = 0.352778          # 1 pt = 0,3528 mm
+GAP_MM = 1.4                  # separación entre bloques del badge
+SUB_MARGEN_MM = 1.8           # margen entre open y nombre/ID
+EXTRA_FILA_MM = 0.9           # padding + bordes de cada fila de la tabla
 
 
 # ---------------------------------------------------------------- utilidades
@@ -223,6 +243,22 @@ def qr_uri(texto: str, escala: int = 10) -> str:
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def sustituir_url(url: str, compid: str, pid) -> str:
+    """Rellena los marcadores de una URL de QR.
+
+    {compid} -> id de la competición; {competitor_id} (o {id}) -> registrantId.
+    IMPORTANTE: los .replace van sobre `url`, no sobre una cadena vacía; si se
+    escribe "url or ''.replace(...)" la precedencia hace que los replace se
+    apliquen al literal '' y la URL sale sin sustituir.
+    """
+    if not url:
+        return ""
+    return (url
+            .replace("{compid}", str(compid))
+            .replace("{competitor_id}", str(pid))
+            .replace("{id}", str(pid)))
+
+
 # ------------------------------------------------------------- lectura WCIF
 
 def descendientes(act: dict):
@@ -244,6 +280,9 @@ def construir_filas(wcif: dict, cfg: dict):
     def procesar(act: dict) -> None:
         m = _match_ronda(act)
 
+        # ¿Esta actividad es la ronda "efectiva"? Lo es si es ronda y ninguna
+        # actividad interior suya es también una ronda (p. ej. los intentos
+        # 333fm-r1-a1 de FMC cuelgan de 333fm-r1, o al revés).
         if m is not None and not any(_match_ronda(d) for d in descendientes(act)):
             inicio = hora_de(act, cfg.get("convertir_desde_utc", False))
             if inicio is None:
@@ -369,7 +408,7 @@ def diagnostico(wcif: dict, cfg: dict) -> None:
     desconocidos = codigos_desconocidos(wcif, cfg)
     if desconocidos:
         print(f"AVISO, códigos sin letra asignada: {sorted(desconocidos)}")
-        print("       añádelos a CONFIG['marcas'] (clave = sufijo del código).")
+        print("       añádelo a CONFIG['marcas'] (clave = sufijo del código).")
     if not codes:
         print("AVISO: no hay asignaciones (tareas) en el WCIF; la columna Tareas saldrá vacía.")
     print("\nHorario detectado:")
@@ -394,7 +433,7 @@ PLANTILLA = r"""<!doctype html>
   .badge {
     width: {{ w }}mm; height: {{ h }}mm; padding: {{ m }}mm;
     background: {{ c.fondo }}; color: {{ c.texto }};
-    display: flex; flex-direction: column; gap: 1.4mm; overflow: hidden;
+    display: flex; flex-direction: column; gap: {{ gap }}mm; overflow: hidden;
     page-break-after: always; break-after: page;
   }
   .badge:last-child { page-break-after: auto; break-after: auto; }
@@ -402,13 +441,13 @@ PLANTILLA = r"""<!doctype html>
   .cab { width: 100%; flex: 0 0 auto; }
   .cab .titulo { text-align: center; font-weight: 700; font-size: {{ t.open }}pt; line-height: 1.1; }
   .cab .sub { display: flex; justify-content: space-between; align-items: baseline;
-              margin-top: 0.6mm; font-size: {{ t.competidor }}pt; line-height: 1.1; }
+              margin-top: {{ sub_margen }}mm; font-size: {{ t.competidor }}pt; line-height: 1.1; }
   .cab .sub .id { font-weight: 700; white-space: nowrap; font-size: {{ t.id }}pt; }
 
   .cuerpo { flex: 1 1 auto; display: flex; gap: 2mm; min-height: 0; overflow: hidden; }
   .izq { flex: 1 1 auto; min-width: 0; }
   .der { flex: 0 0 {{ der }}mm; width: {{ der }}mm;
-         display: flex; flex-direction: column; align-items: center; gap: 1.4mm; }
+         display: flex; flex-direction: column; align-items: center; gap: {{ gap }}mm; }
 
   table.hor { width: 100%; border-collapse: collapse; table-layout: fixed;
               background: {{ c.tabla_fondo }}; color: {{ c.tabla_texto }};
@@ -418,19 +457,22 @@ PLANTILLA = r"""<!doctype html>
   table.hor th { text-align: center; font-weight: 700; }
   td.hora { white-space: nowrap; }
   td.tareas { text-align: center; font-weight: 700; }
-  tr.dia td { text-align: center; font-weight: 700; color: {{ c.fondo }}; background: #ffffff; }
+  tr.dia td { text-align: center; font-weight: 700;
+              color: {{ c.tabla_texto }}; background: #ffffff; }
   tr.pausa td { text-align: center; font-style: italic; }
 
   .qr { width: 100%; }
   .qr .tit { font-size: {{ t.qr_tit }}pt; font-weight: 700; text-align: center; margin-bottom: 0.6mm; }
   .qr img { width: 100%; display: block; }
-  .logo img { max-width: 100%; max-height: 11mm; display: block; margin: 0 auto; }
-  .leyenda { width: 100%; margin-top: auto; border: 0.25mm solid {{ c.texto }}; font-size: {{ t.leyenda }}pt; }
+  .logo img { max-width: 100%; max-height: 14mm; display: block; margin: 0 auto; }
+  .leyenda { width: 100%; border: 0.25mm solid {{ c.texto }}; font-size: {{ t.leyenda }}pt; }
   .leyenda .lt { text-align: center; font-weight: 700; font-size: {{ t.leyenda_tit }}pt;
                  border-bottom: 0.2mm solid {{ c.texto }}; padding: 0.3mm 0; }
   .leyenda table { width: 100%; border-collapse: collapse; }
   .leyenda td { padding: 0.25mm 0.6mm; }
   .leyenda td.l { font-weight: 700; width: 26%; text-align: center; }
+  .pie { width: 100%; margin-top: auto; text-align: center; }
+  .pie img { max-width: 100%; max-height: 12mm; display: block; margin: 0 auto; }
 </style>
 </head>
 <body>
@@ -471,6 +513,7 @@ PLANTILLA = r"""<!doctype html>
         <div class="lt">Leyenda</div>
         <table>{% for letra, txt in leyenda %}<tr><td class="l">{{ letra }}</td><td>{{ txt }}</td></tr>{% endfor %}</table>
       </div>
+      {% if logo_pie %}<div class="pie"><img src="{{ logo_pie }}" alt=""></div>{% endif %}
     </div>
   </div>
 </div>
@@ -480,7 +523,38 @@ PLANTILLA = r"""<!doctype html>
 """
 
 
-def render(wcif: dict, cfg: dict, plantilla: str, solo_ids=None) -> str:
+def _tamano_tabla(dias: list, cfg: dict, t: dict) -> float:
+    """Calcula el tamaño de letra de la tabla.
+
+    Modo automático (tabla_auto=true): estima la altura disponible y reparte
+    las filas para que la tabla llene la hoja, con tope "tabla_max".
+    Modo fijo: parte de "tabla" y solo baja (hasta "tabla_min") si sobran filas.
+    """
+    tmin = float(t.get("tabla_min", 4.6))
+
+    # filas totales: cabecera + una por día + una por actividad/pausa
+    n_filas = 1 + sum(1 + len(d["filas"]) for d in dias)
+
+    if not cfg.get("tabla_auto", True):
+        tmax = float(t.get("tabla", 7.4))
+        return min(tmax, max(tmin, tmax * 30 / max(n_filas - 1, 1)))
+
+    tmax_auto = float(t.get("tabla_max", 14.0))
+
+    # Altura disponible para la tabla (en mm): página - márgenes - cabecera
+    # - separaciones entre bloques.
+    h = float(cfg["pagina"]["alto_mm"])
+    m = float(cfg["pagina"]["margen_mm"])
+    cab = (float(t["open"]) * 1.1 + float(t["competidor"]) * 1.1) * MM_POR_PT + SUB_MARGEN_MM
+    disponible = h - 2 * m - cab - 2 * GAP_MM
+
+    # Cada fila mide: 1.15 * pt (interlineado) * MM_POR_PT + EXTRA_FILA_MM
+    # n_filas * (1.15 * pt * MM_POR_PT + EXTRA) = disponible  ->  despejamos pt
+    pt = (disponible / max(n_filas, 1) - EXTRA_FILA_MM) / (1.15 * MM_POR_PT)
+    return max(tmin, min(tmax_auto, pt))
+
+
+def render(wcif: dict, cfg: dict, plantilla: str, solo_ids=None, cache_logos=None) -> str:
     from jinja2 import Template
 
     filas, rondas, grupos = construir_filas(wcif, cfg)
@@ -489,23 +563,30 @@ def render(wcif: dict, cfg: dict, plantilla: str, solo_ids=None) -> str:
     t = dict(CONFIG["tamanos"])
     t.update(cfg.get("tamanos") or {})
 
-    total = sum(1 + len(d["filas"]) for d in dias)
-    tmax = float(t.get("tabla", 7.4))
-    tmin = float(t.get("tabla_min", 4.6))
-    pt = min(tmax, max(tmin, tmax * 30 / max(total, 1)))
+    pt = _tamano_tabla(dias, cfg, t)
 
     logos_cfg = cfg.get("logos") or {}
     logo_wca = data_uri(logos_cfg.get("wca", "")) if logos_cfg.get("wca") else ""
     otros = [u for u in (data_uri(p) for p in logos_cfg.get("otros", [])) if u]
+    cache_logos = {} if cache_logos is None else cache_logos
+
+    pie_ruta = (logos_cfg.get("pie") or "").strip()
+    if pie_ruta:
+        if pie_ruta not in cache_logos:
+            cache_logos[pie_ruta] = data_uri(pie_ruta)
+        logo_pie = cache_logos[pie_ruta]
+    else:
+        logo_pie = ""
 
     qr_cfg = cfg.get("qr") or {}
+    compid = str(wcif.get("id") or cfg.get("titulo", ""))
     qr_cache: dict = {}
 
     def qr_img(clave: str, pid) -> str:
         img = (qr_cfg.get(clave + "_img") or "").strip()
         if img:
             return data_uri(img)
-        url = (qr_cfg.get(clave) or "").replace("{id}", str(pid))
+        url = sustituir_url(qr_cfg.get(clave, ""), compid, pid)
         if url not in qr_cache:
             qr_cache[url] = qr_uri(url, cfg.get("escala_qr", 10))
         return qr_cache[url]
@@ -553,11 +634,14 @@ def render(wcif: dict, cfg: dict, plantilla: str, solo_ids=None) -> str:
         w=cfg["pagina"]["ancho_mm"],
         h=cfg["pagina"]["alto_mm"],
         m=cfg["pagina"]["margen_mm"],
+        gap=GAP_MM,
+        sub_margen=SUB_MARGEN_MM,
         der=round(cfg["pagina"]["ancho_mm"] * 0.29, 1),
         pt=round(pt, 2),
         leyenda=cfg.get("leyenda", []),
         logo_wca=logo_wca,
         logos=otros,
+        logo_pie=logo_pie,
     )
 
 
@@ -584,7 +668,8 @@ def main(argv=None) -> int:
         return 0
 
     plantilla = Path(args.plantilla).read_text(encoding="utf-8") if args.plantilla else PLANTILLA
-    html = render(wcif, cfg, plantilla, args.ids)
+    cache_logos = {}
+    html = render(wcif, cfg, plantilla, args.ids, cache_logos)
 
     Path(args.html).write_text(html, encoding="utf-8")
     print(f"HTML: {Path(args.html).resolve()}")
