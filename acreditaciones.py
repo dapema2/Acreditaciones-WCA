@@ -18,26 +18,48 @@ Interfaz gráfica
 ----------------
     python interfaz.py     # tamaños, fuentes, colores, QR y logos sin editar código
 
+Título
+------
+El título de la acreditación es el nombre de la competición tal como figura en
+el WCIF ("name"); no hay que configurarlo. Si quieres forzar otro, puedes poner
+"titulo" en el JSON de ajustes (--config), que tiene prioridad.
+
+Ajustes preestablecidos
+-----------------------
+Los valores de CONFIG ya son los ajustes habituales (tamaños de letra grandes
+en cabecera, QR y leyenda). Además, si junto al script existe un archivo
+"ajustes.json" (el que guarda la interfaz), la interfaz lo carga al arrancar y
+arranca con esos valores.
+
 Tamaños y fuentes
 -----------------
 Todos los tamaños están en CONFIG["tamanos"] (pt) y se aplican en la plantilla:
     open          nombre del open (cabecera)
     competidor    nombre del competidor
     id            ID del competidor
-    tabla         cuerpo de la tabla de horario (modo fijo)
+    tabla         cuerpo de la tabla de horario (tope en modo fijo)
     tabla_min     mínimo de la tabla (se usa en ambos modos)
     tabla_max     tope superior en modo automático
     qr_tit        títulos "Grupos" / "Resultados"
     leyenda       texto de la leyenda
     leyenda_tit   rótulo "Leyenda"
 CONFIG["tabla_auto"]:
-    true  -> la tabla siempre ocupa el máximo tamaño posible: se calcula el
-             tamaño de letra para que llene la hoja una vez colocados la
-             cabecera, los QR y la leyenda (con tope "tabla_max").
-    false -> tamaño fijo: parte de "tabla" y solo se reduce (hasta "tabla_min")
-             si hay demasiadas filas.
+    true  -> la tabla siempre ocupa el máximo tamaño posible: el tamaño de letra
+             crece hasta llenar la hoja (con tope "tabla_max").
+    false -> tamaño fijo: nunca supera "tabla", pero puede reducirse (hasta
+             "tabla_min") si hay demasiadas filas.
+En ambos modos, si la tabla aún no cabe, se reparte en DOS O MÁS tablas en
+paralelo (máximo 4), cada una con su cabecera "Hora / Ronda / Tareas". El
+reparto evita dejar el encabezado de un día huérfano al final de una columna.
 Las fuentes se eligen en CONFIG["fuente"] (todo) y CONFIG["fuente_tabla"]
 (opcional; si está vacío, la tabla usa la general).
+
+Página y columna derecha
+------------------------
+CONFIG["pagina"]: "ancho_mm", "alto_mm", "margen_mm" y "columna_derecha_mm".
+Este último controla el ancho de la columna de QR y leyenda: 0 (por defecto)
+significa automático = min(29 % del ancho, 34 % del alto), para que en formato
+horizontal el QR no se agrande sin control. Pon un valor > 0 para fijarlo.
 
 QR y logos
 ----------
@@ -70,6 +92,7 @@ import argparse
 import base64
 import io
 import json
+import math
 import mimetypes
 import re
 import sys
@@ -78,13 +101,19 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 # ==========================================================================
-# CONFIGURACIÓN: lo único que cambia entre competiciones
+# CONFIGURACIÓN: los valores por defecto. El JSON de ajustes (--config, o el
+# ajustes.json que carga la interfaz) puede sobreescribir cualquiera.
 # ==========================================================================
 
+# El título de la acreditación sale del WCIF ("name" de la competición);
+# "titulo" solo hace falta si quieres sobreescribirlo desde --config.
 CONFIG = {
-    "titulo": "CoriaSoRalAlbur2027",
+    # "titulo": "",
 
-    "pagina": {"ancho_mm": 95, "alto_mm": 135, "margen_mm": 4},
+    # "columna_derecha_mm": ancho de la columna de QR y leyenda. 0 = automático
+    # (29 % del ancho, limitado al 34 % del alto para que no se dispare en
+    # formato horizontal).
+    "pagina": {"ancho_mm": 95, "alto_mm": 135, "margen_mm": 4, "columna_derecha_mm": 0},
 
     "colores": {
         "fondo": "#7b1f2e",
@@ -97,15 +126,15 @@ CONFIG = {
     "fuente_tabla": "",                # vacío -> usa la general
 
     "tamanos": {
-        "open": 8.0,
-        "competidor": 7.0,
-        "id": 7.0,
-        "tabla": 7.4,        # modo fijo
+        "open": 14.0,
+        "competidor": 12.0,
+        "id": 12.0,
+        "tabla": 7.4,        # tope en modo fijo
         "tabla_min": 4.6,
         "tabla_max": 14.0,   # tope en modo automático
-        "qr_tit": 7.2,
-        "leyenda": 6.6,
-        "leyenda_tit": 6.8,
+        "qr_tit": 10.0,
+        "leyenda": 10.0,
+        "leyenda_tit": 8.0,
     },
     "tabla_auto": True,      # true: máximo posible; false: tamaño fijo
 
@@ -143,6 +172,9 @@ CONFIG = {
     "escala_qr": 10,
 }
 
+# Nombre del archivo de ajustes que la interfaz carga al arrancar (si existe).
+ARCHIVO_AJUSTES = "ajustes.json"
+
 # ==========================================================================
 # A partir de aquí normalmente no hace falta tocar nada
 # ==========================================================================
@@ -156,6 +188,7 @@ MM_POR_PT = 0.352778          # 1 pt = 0,3528 mm
 GAP_MM = 1.4                  # separación entre bloques del badge
 SUB_MARGEN_MM = 1.8           # margen entre open y nombre/ID
 EXTRA_FILA_MM = 0.9           # padding + bordes de cada fila de la tabla
+MAX_COLUMNAS_TABLA = 4        # tope de tablas en paralelo
 
 
 # ---------------------------------------------------------------- utilidades
@@ -176,6 +209,11 @@ def cargar_wcif(compid: str) -> dict:
     r = requests.get(url, timeout=90)
     r.raise_for_status()
     return r.json()
+
+
+def titulo_de(wcif: dict, cfg: dict) -> str:
+    """Título de la acreditación: el name del WCIF, salvo override en config."""
+    return (cfg.get("titulo") or "").strip() or str(wcif.get("name") or wcif.get("id") or "")
 
 
 def nombre_de(persona: dict) -> str:
@@ -397,7 +435,7 @@ def diagnostico(wcif: dict, cfg: dict) -> None:
     filas, rondas, grupos = construir_filas(wcif, cfg)
     seleccion = sum(1 for p in wcif.get("persons", []) if es_seleccionada(p, cfg))
 
-    print(f"Competición      : {wcif.get('name') or wcif.get('id')}")
+    print(f"Competición      : {titulo_de(wcif, cfg)}")
     print(f"Personas         : {len(wcif.get('persons', []))}  (sin rol: {sin_rol})")
     print(f"Roles            : {dict(roles)}")
     print(f"Seleccionadas    : {seleccion}")
@@ -445,7 +483,8 @@ PLANTILLA = r"""<!doctype html>
   .cab .sub .id { font-weight: 700; white-space: nowrap; font-size: {{ t.id }}pt; }
 
   .cuerpo { flex: 1 1 auto; display: flex; gap: 2mm; min-height: 0; overflow: hidden; }
-  .izq { flex: 1 1 auto; min-width: 0; }
+  .izq { flex: 1 1 auto; min-width: 0; display: flex; gap: 2mm; align-items: flex-start; }
+  .tabla-col { flex: 1 1 0; min-width: 0; }
   .der { flex: 0 0 {{ der }}mm; width: {{ der }}mm;
          display: flex; flex-direction: column; align-items: center; gap: {{ gap }}mm; }
 
@@ -487,22 +526,25 @@ PLANTILLA = r"""<!doctype html>
   </div>
   <div class="cuerpo">
     <div class="izq">
+      {% for col in b.columnas %}
+      <div class="tabla-col">
       <table class="hor">
-        <colgroup><col style="width:15%"><col><col style="width:28%"></colgroup>
+        <colgroup><col style="width:22%"><col><col style="width:34%"></colgroup>
         <thead><tr><th>Hora</th><th>Ronda</th><th>Tareas</th></tr></thead>
         <tbody>
-        {% for d in b.dias %}
-          <tr class="dia"><td colspan="3">{{ d.nombre }}</td></tr>
-          {% for f in d.filas %}
-            {% if f.pausa %}
-          <tr class="pausa"><td class="hora">{{ f.hora }}</td><td colspan="2">{{ f.etiqueta }}</td></tr>
-            {% else %}
-          <tr><td class="hora">{{ f.hora }}</td><td>{{ f.etiqueta }}</td><td class="tareas">{{ f.marcas }}</td></tr>
-            {% endif %}
-          {% endfor %}
+        {% for r in col %}
+          {% if r.dia %}
+          <tr class="dia"><td colspan="3">{{ r.dia }}</td></tr>
+          {% elif r.pausa %}
+          <tr class="pausa"><td class="hora">{{ r.hora }}</td><td colspan="2">{{ r.etiqueta }}</td></tr>
+          {% else %}
+          <tr><td class="hora">{{ r.hora }}</td><td>{{ r.etiqueta }}</td><td class="tareas">{{ r.marcas }}</td></tr>
+          {% endif %}
         {% endfor %}
         </tbody>
       </table>
+      </div>
+      {% endfor %}
     </div>
     <div class="der">
       <div class="qr"><div class="tit">Grupos</div><img src="{{ b.qr_grupos }}" alt="QR grupos"></div>
@@ -523,35 +565,98 @@ PLANTILLA = r"""<!doctype html>
 """
 
 
-def _tamano_tabla(dias: list, cfg: dict, t: dict) -> float:
-    """Calcula el tamaño de letra de la tabla.
+def _ancho_columna(cfg: dict) -> float:
+    """Ancho de la columna derecha (QR + leyenda).
 
-    Modo automático (tabla_auto=true): estima la altura disponible y reparte
-    las filas para que la tabla llene la hoja, con tope "tabla_max".
-    Modo fijo: parte de "tabla" y solo baja (hasta "tabla_min") si sobran filas.
+    Automático (columna_derecha_mm = 0): 29 % del ancho, limitado al 34 % del
+    alto para que en formato horizontal el QR no crezca sin control.
     """
+    expl = float((cfg["pagina"].get("columna_derecha_mm") or 0))
+    if expl > 0:
+        return round(expl, 1)
+    w = float(cfg["pagina"]["ancho_mm"])
+    h = float(cfg["pagina"]["alto_mm"])
+    return round(min(w * 0.29, h * 0.34), 1)
+
+
+def _plan_filas(dias: list) -> list:
+    """Aplana los días en una lista de filas conservando el id de actividad,
+    para poder repartir en columnas y rellenar las tareas después."""
+    plan = []
+    for d in dias:
+        plan.append({"tipo": "dia", "dia": d["nombre"]})
+        for f in d["filas"]:
+            plan.append({
+                "tipo": "fila",
+                "id": f["id"],
+                "hora": f["inicio"].strftime("%H:%M"),
+                "etiqueta": f["etiqueta"],
+                "pausa": f["pausa"],
+            })
+    return plan
+
+
+def _repartir(plan: list, n: int) -> list:
+    """Divide las filas en n trozos aproximados.
+
+    Evita cortar justo después de un encabezado de día (quedaría huérfano al
+    final de una columna); si pasa, ese encabezado baja a la siguiente.
+    """
+    if n <= 1 or len(plan) <= n:
+        return [plan]
+    objetivo = math.ceil(len(plan) / n)
+    trozos, cur, i = [], [], 0
+    while i < len(plan):
+        cur.append(plan[i])
+        i += 1
+        if len(cur) >= objetivo and i < len(plan):
+            if cur[-1]["tipo"] == "dia" and len(cur) > 1:
+                cur.pop()
+                i -= 1
+            trozos.append(cur)
+            cur = []
+    if cur:
+        if len(trozos) >= n:
+            trozos[-1].extend(cur)
+        else:
+            trozos.append(cur)
+    return trozos
+
+
+def _layout_tabla(dias: list, cfg: dict, t: dict):
+    """Decide tamaño de letra de la tabla y en cuántas tablas se reparte.
+
+    Devuelve (pt, n_columnas). El cálculo:
+      * altura disponible = alto de página - márgenes - cabecera - separaciones
+      * por columna caben (n_filas/n + thead) filas -> despeja pt
+      * si con el pt (limitado por su tope) siguen sin caber, se prueba con más
+        columnas, hasta MAX_COLUMNAS_TABLA.
+    Modo automático: el tope es "tabla_max". Modo fijo: nunca supera "tabla",
+    pero puede bajar hasta "tabla_min".
+    """
+    auto = bool(cfg.get("tabla_auto", True))
     tmin = float(t.get("tabla_min", 4.6))
+    tope = float(t.get("tabla_max", 14.0) if auto else t.get("tabla", 7.4))
 
-    # filas totales: cabecera + una por día + una por actividad/pausa
-    n_filas = 1 + sum(1 + len(d["filas"]) for d in dias)
-
-    if not cfg.get("tabla_auto", True):
-        tmax = float(t.get("tabla", 7.4))
-        return min(tmax, max(tmin, tmax * 30 / max(n_filas - 1, 1)))
-
-    tmax_auto = float(t.get("tabla_max", 14.0))
-
-    # Altura disponible para la tabla (en mm): página - márgenes - cabecera
-    # - separaciones entre bloques.
+    n_filas = 1 + sum(1 + len(d["filas"]) for d in dias)  # thead + días + filas
     h = float(cfg["pagina"]["alto_mm"])
     m = float(cfg["pagina"]["margen_mm"])
     cab = (float(t["open"]) * 1.1 + float(t["competidor"]) * 1.1) * MM_POR_PT + SUB_MARGEN_MM
-    disponible = h - 2 * m - cab - 2 * GAP_MM
+    disponible = max(h - 2 * m - cab - 2 * GAP_MM, 10.0)
 
-    # Cada fila mide: 1.15 * pt (interlineado) * MM_POR_PT + EXTRA_FILA_MM
-    # n_filas * (1.15 * pt * MM_POR_PT + EXTRA) = disponible  ->  despejamos pt
-    pt = (disponible / max(n_filas, 1) - EXTRA_FILA_MM) / (1.15 * MM_POR_PT)
-    return max(tmin, min(tmax_auto, pt))
+    pt, ncols = tope, 1
+    for n in range(1, MAX_COLUMNAS_TABLA + 1):
+        por_col = n_filas / n + 1          # + la fila de cabecera de la tabla
+        pt_estimado = (disponible / por_col - EXTRA_FILA_MM) / (1.15 * MM_POR_PT)
+        pt = min(tope, max(tmin, pt_estimado))
+        rh = 1.15 * pt * MM_POR_PT + EXTRA_FILA_MM
+        caben = max(int(disponible / rh) - 1, 1)   # filas que caben por columna
+        if math.ceil(n_filas / caben) <= n:
+            ncols = n
+            break
+    else:
+        ncols = MAX_COLUMNAS_TABLA
+    return round(pt, 2), ncols
 
 
 def render(wcif: dict, cfg: dict, plantilla: str, solo_ids=None, cache_logos=None) -> str:
@@ -563,7 +668,8 @@ def render(wcif: dict, cfg: dict, plantilla: str, solo_ids=None, cache_logos=Non
     t = dict(CONFIG["tamanos"])
     t.update(cfg.get("tamanos") or {})
 
-    pt = _tamano_tabla(dias, cfg, t)
+    pt, n_cols = _layout_tabla(dias, cfg, t)
+    trozos = _repartir(_plan_filas(dias), n_cols)
 
     logos_cfg = cfg.get("logos") or {}
     logo_wca = data_uri(logos_cfg.get("wca", "")) if logos_cfg.get("wca") else ""
@@ -579,7 +685,7 @@ def render(wcif: dict, cfg: dict, plantilla: str, solo_ids=None, cache_logos=Non
         logo_pie = ""
 
     qr_cfg = cfg.get("qr") or {}
-    compid = str(wcif.get("id") or cfg.get("titulo", ""))
+    compid = str(wcif.get("id") or "")
     qr_cache: dict = {}
 
     def qr_img(clave: str, pid) -> str:
@@ -606,27 +712,32 @@ def render(wcif: dict, cfg: dict, plantilla: str, solo_ids=None, cache_logos=Non
             continue
 
         marcas = marcas_persona(p, rondas, grupos, cfg)
-        dias_p = []
-        for d in dias:
-            fl = [{
-                "hora": f["inicio"].strftime("%H:%M"),
-                "etiqueta": f["etiqueta"],
-                "pausa": f["pausa"],
-                "marcas": " ".join(marcas.get(f["id"], [])),
-            } for f in d["filas"]]
-            dias_p.append({"nombre": d["nombre"], "filas": fl})
+        columnas = []
+        for trozo in trozos:
+            col = []
+            for r in trozo:
+                if r["tipo"] == "dia":
+                    col.append({"dia": r["dia"]})
+                else:
+                    col.append({
+                        "hora": r["hora"],
+                        "etiqueta": r["etiqueta"],
+                        "pausa": r["pausa"],
+                        "marcas": " ".join(marcas.get(r["id"], [])),
+                    })
+            columnas.append(col)
 
         badges.append({
             "id": pid,
             "nombre": nombre_de(p) if cfg.get("mostrar_nombre") else "",
-            "dias": dias_p,
+            "columnas": columnas,
             "qr_grupos": qr_img("grupos", pid),
             "qr_resultados": qr_img("resultados", pid),
         })
 
     return Template(plantilla).render(
         badges=badges,
-        titulo=cfg.get("titulo", ""),
+        titulo=titulo_de(wcif, cfg),
         fuente=cfg.get("fuente", "Arial, sans-serif"),
         fuente_tabla=cfg.get("fuente_tabla") or cfg.get("fuente", "Arial, sans-serif"),
         c=cfg["colores"],
@@ -636,8 +747,8 @@ def render(wcif: dict, cfg: dict, plantilla: str, solo_ids=None, cache_logos=Non
         m=cfg["pagina"]["margen_mm"],
         gap=GAP_MM,
         sub_margen=SUB_MARGEN_MM,
-        der=round(cfg["pagina"]["ancho_mm"] * 0.29, 1),
-        pt=round(pt, 2),
+        der=_ancho_columna(cfg),
+        pt=pt,
         leyenda=cfg.get("leyenda", []),
         logo_wca=logo_wca,
         logos=otros,

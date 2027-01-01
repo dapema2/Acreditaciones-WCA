@@ -9,12 +9,22 @@ Uso:
 Necesita acreditaciones.py y WCALogo_white.svg en la misma carpeta. Genera la
 acreditación igual que el script (misma plantilla y misma lógica), pero permite
 cambiar sin tocar código:
-  * tamaños de letra de cada elemento y modo de la tabla (fijo o máximo posible)
+  * tamaño de página, tamaños de letra y modo de la tabla (fijo o máximo posible)
   * fuentes
   * colores
   * QR (URL que se genera, o imagen PNG/SVG ya hecha)
   * logos (entre QR, adicionales y el del pie de la columna derecha)
-  * título, competición y rutas de salida
+  * ID de la competición y rutas de salida
+
+Ajustes iniciales
+-----------------
+Al arrancar, la interfaz carga automáticamente "ajustes.json" si existe en la
+carpeta (el que ella misma guarda con "Guardar ajustes JSON"); la clave
+"titulo" se ignora, porque el título sale del nombre del WCIF.
+
+El título que aparece en la acreditación es el nombre de la competición tal
+como figura en el WCIF; no se configura aquí (se puede forzar con "titulo"
+en el JSON de ajustes).
 
 Los QR tienen valores por defecto que ya vienen rellenos y admiten marcadores:
     Grupos     -> https://www.competitiongroups.com/competitions/{compid}/persons/{competitor_id}
@@ -37,6 +47,8 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 
 import acreditaciones as base
 
+
+ARCHIVO_AJUSTES = "ajustes.json"
 
 CAMPOS_TAMANO = [
     ("open", "Nombre del open"),
@@ -82,7 +94,7 @@ class App(tk.Tk):
         super().__init__()
         self.title("Acreditaciones WCA")
         self.geometry("900x880")
-        self.cfg = json.loads(json.dumps(base.CONFIG))
+        self.cfg = self._cfg_inicial()
 
         self.vars = {}
         self.var_color = {}
@@ -107,6 +119,20 @@ class App(tk.Tk):
 
         self._volcar_cfg()
 
+    def _cfg_inicial(self) -> dict:
+        """CONFIG del script, más ajustes.json si existe (sin la clave titulo)."""
+        cfg = json.loads(json.dumps(base.CONFIG))
+        ruta = Path(__file__).resolve().parent / ARCHIVO_AJUSTES
+        if ruta.exists():
+            try:
+                datos = json.loads(ruta.read_text(encoding="utf-8"))
+                datos.pop("titulo", None)          # el título sale del WCIF
+                datos.pop("_compid", None)         # la competición se escribe a mano
+                cfg = base.merge(cfg, datos)
+            except Exception:
+                pass                                # ajustes corruptos: se usan los de serie
+        return cfg
+
     # ------------------------------------------------------------- pestañas
 
     def _tab_general(self) -> ttk.Frame:
@@ -122,9 +148,7 @@ class App(tk.Tk):
             return e
 
         self.vars["compid"] = tk.StringVar()
-        self.vars["titulo"] = tk.StringVar()
         campo("ID de la competición (ej. CoriaSoRalAlbur2027)", self.vars["compid"])
-        campo("Título que aparece en la acreditación", self.vars["titulo"])
 
         self.vars["fuente"] = tk.StringVar()
         self.vars["fuente_tabla"] = tk.StringVar()
@@ -139,7 +163,8 @@ class App(tk.Tk):
                         variable=self.vars["mostrar_nombre"]).grid(row=fila, column=1, sticky="w", padx=8)
         fila += 1
 
-        for k, et in (("ancho_mm", "Ancho (mm)"), ("alto_mm", "Alto (mm)"), ("margen_mm", "Margen (mm)")):
+        for k, et in (("ancho_mm", "Ancho (mm)"), ("alto_mm", "Alto (mm)"), ("margen_mm", "Margen (mm)"),
+                      ("columna_derecha_mm", "Columna QR/leyenda (mm; 0 = automática)")):
             self.vars["pag_" + k] = tk.StringVar()
             ttk.Label(f, text=et).grid(row=fila, column=0, sticky="w", pady=4)
             ttk.Entry(f, textvariable=self.vars["pag_" + k], width=10).grid(row=fila, column=1, sticky="w", padx=8)
@@ -149,6 +174,10 @@ class App(tk.Tk):
         self.vars["pdf"] = tk.StringVar(value="acreditaciones.pdf")
         campo("HTML de salida", self.vars["html"])
         campo("PDF de salida", self.vars["pdf"])
+
+        ttk.Label(f, text="El título de la acreditación es el nombre de la competición\n"
+                          "tal como aparece en el WCIF (campo \"name\").",
+                  foreground="#555").grid(row=fila, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
         f.columnconfigure(1, weight=1)
         return f
@@ -171,7 +200,8 @@ class App(tk.Tk):
         ttk.Label(f, text="Modo automático: se calcula el tamaño para que la tabla llene la hoja\n"
                           "una vez colocados cabecera, QR y leyenda (con tope 'tabla_max').\n"
                           "Modo fijo: parte del tamaño indicado y solo se reduce (hasta 'tabla_min')\n"
-                          "si hay demasiadas filas.",
+                          "si hay demasiadas filas. En ambos modos, si la tabla aún no cabe se\n"
+                          "reparte en varias tablas en paralelo (hasta 4).",
                   foreground="#555").grid(row=fila, column=0, columnspan=3, sticky="w", pady=(6, 0))
         return f
 
@@ -239,13 +269,12 @@ class App(tk.Tk):
 
     def _volcar_cfg(self):
         """Lleva CONFIG a los widgets."""
-        self.vars["compid"].set(self.cfg.get("_compid", "CoriaSoRalAlbur2027"))
-        self.vars["titulo"].set(self.cfg.get("titulo", ""))
+        self.vars["compid"].set("")
         self.vars["fuente"].set(self.cfg.get("fuente", ""))
         self.vars["fuente_tabla"].set(self.cfg.get("fuente_tabla", ""))
         self.vars["mostrar_nombre"].set(bool(self.cfg.get("mostrar_nombre", True)))
-        for k in ("ancho_mm", "alto_mm", "margen_mm"):
-            self.vars["pag_" + k].set(str(self.cfg["pagina"][k]))
+        for k in ("ancho_mm", "alto_mm", "margen_mm", "columna_derecha_mm"):
+            self.vars["pag_" + k].set(str(self.cfg["pagina"].get(k, "")))
         for clave, _ in CAMPOS_TAMANO:
             self.vars["t_" + clave].set(str(self.cfg["tamanos"].get(clave, "")))
         self.var_tabla_auto.set(bool(self.cfg.get("tabla_auto", True)))
@@ -270,15 +299,16 @@ class App(tk.Tk):
         if not compid:
             raise ValueError("Escribe el ID de la competición.")
 
-        cfg["titulo"] = self.vars["titulo"].get().strip() or compid
         cfg["fuente"] = self.vars["fuente"].get().strip() or base.CONFIG["fuente"]
         cfg["fuente_tabla"] = self.vars["fuente_tabla"].get().strip()
         cfg["mostrar_nombre"] = bool(self.vars["mostrar_nombre"].get())
 
         try:
-            cfg["pagina"] = {k: float(self.vars["pag_" + k].get()) for k in ("ancho_mm", "alto_mm", "margen_mm")}
+            pag = {k: float(self.vars["pag_" + k].get()) for k in
+                   ("ancho_mm", "alto_mm", "margen_mm", "columna_derecha_mm")}
         except ValueError:
-            raise ValueError("Ancho, alto y margen deben ser números.")
+            raise ValueError("Los tamaños de página deben ser números.")
+        cfg["pagina"] = pag
 
         for clave, _ in CAMPOS_TAMANO:
             try:
@@ -309,7 +339,6 @@ class App(tk.Tk):
             "otros": otros,
             "pie": self.vars["logo_pie"].get().strip(),
         }
-        cfg["_compid"] = compid
         return cfg, compid
 
     def _generar_html(self) -> tuple[str, dict]:
@@ -368,8 +397,9 @@ class App(tk.Tk):
             return
         ruta = filedialog.asksaveasfilename(defaultextension=".json",
                                             filetypes=[("JSON", "*.json")],
-                                            initialfile="ajustes.json")
+                                            initialfile=ARCHIVO_AJUSTES)
         if ruta:
+            cfg.pop("titulo", None)
             Path(ruta).write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
             self.estado.config(text=f"Ajustes: {ruta}")
 
@@ -379,6 +409,8 @@ class App(tk.Tk):
             return
         try:
             datos = json.loads(Path(ruta).read_text(encoding="utf-8"))
+            datos.pop("titulo", None)      # el título sale del WCIF
+            datos.pop("_compid", None)     # la competición se escribe a mano
             self.cfg = base.merge(json.loads(json.dumps(base.CONFIG)), datos)
             self._volcar_cfg()
             self.estado.config(text=f"Ajustes cargados: {ruta}")
